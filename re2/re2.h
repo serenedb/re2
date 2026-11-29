@@ -1005,11 +1005,6 @@ inline RE2::Arg RE2::Octal(T* ptr) {
   });
 }
 
-// Silence warnings about missing initializers for members of LazyRE2.
-#if defined(__GNUC__)
-#pragma GCC diagnostic ignored "-Wmissing-field-initializers"
-#endif
-
 // Helper for writing global or static RE2s safely.
 // Write
 //     static LazyRE2 re = {".*"};
