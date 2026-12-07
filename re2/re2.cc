@@ -917,6 +917,32 @@ bool RE2::Match(absl::string_view text,
   return MatchImpl(text, startpos, endpos, re_anchor, submatch, nsubmatch);
 }
 
+ABSL_ATTRIBUTE_ALWAYS_INLINE bool RE2::MatchesPrefix(
+    absl::string_view text) const {
+  const size_t prefixlen = prefix_.size();
+  if (prefixlen > text.size())
+    return false;
+  if (prefix_foldcase_)
+    return ascii_strcasecmp(&prefix_[0], text.data(), prefixlen) == 0;
+  return memcmp(&prefix_[0], text.data(), prefixlen) == 0;
+}
+
+ABSL_ATTRIBUTE_ALWAYS_INLINE bool RE2::SkipToMatch(
+    absl::string_view* text) const {
+  const char* end = text->data() + text->size();
+  if ((!required_literal_.empty() &&
+       required_finder_.Find(required_literal_, text->data(), end) == NULL) ||
+      (has_required_set_ && required_set_->Find(text->data(), end) == NULL))
+    return false;
+  if (prog_->can_prefix_accel()) {
+    const void* start = prog_->PrefixAccel(text->data(), text->size());
+    if (start == NULL)
+      return false;
+    text->remove_prefix(static_cast<const char*>(start) - text->data());
+  }
+  return true;
+}
+
 bool RE2::MatchImpl(absl::string_view text,
                     size_t startpos,
                     size_t endpos,
@@ -1004,18 +1030,9 @@ bool RE2::MatchImpl(absl::string_view text,
   // Check for the required prefix, if any.
   size_t prefixlen = 0;
   if (!prefix_.empty()) {
-    if (startpos != 0)
+    if (startpos != 0 || !MatchesPrefix(subtext))
       return false;
     prefixlen = prefix_.size();
-    if (prefixlen > subtext.size())
-      return false;
-    if (prefix_foldcase_) {
-      if (ascii_strcasecmp(&prefix_[0], subtext.data(), prefixlen) != 0)
-        return false;
-    } else {
-      if (memcmp(&prefix_[0], subtext.data(), prefixlen) != 0)
-        return false;
-    }
     subtext.remove_prefix(prefixlen);
     // If there is a required prefix, the anchor must be at least ANCHOR_START.
     if (re_anchor != ANCHOR_BOTH)
@@ -1072,21 +1089,8 @@ bool RE2::MatchImpl(absl::string_view text,
         break;
       }
 
-      if (!required_literal_.empty() &&
-          required_finder_.Find(required_literal_, subtext.data(),
-                                subtext.data() + subtext.size()) == NULL)
+      if (!SkipToMatch(&subtext))
         return false;
-      if (has_required_set_ &&
-          required_set_->Find(subtext.data(),
-                              subtext.data() + subtext.size()) == NULL)
-        return false;
-      if (prog_->can_prefix_accel()) {
-        const char* p = static_cast<const char*>(prog_->PrefixAccel(subtext.data(), subtext.size()));
-        if (p == NULL) {
-          return false;
-        }
-        subtext.remove_prefix(p - subtext.data());
-      }
 
       if (ncap > 1) {
         int found = prog_->SearchTDFA(subtext, text, Prog::kUnanchored, kind,

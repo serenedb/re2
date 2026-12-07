@@ -269,6 +269,7 @@ class Prog {
   int bytemap_range() { return bytemap_range_; }
   const uint8_t* bytemap() { return bytemap_; }
   bool can_prefix_accel() { return accel_ != Accel::kNone; }
+  size_t accel_lookahead() const { return accel_lookahead_; }
   bool literal_prefix_accel() {
     return accel_ == Accel::kLiteral || accel_ == Accel::kFoldCase;
   }
@@ -393,6 +394,7 @@ class Prog {
   int SearchTDFA(absl::string_view text, absl::string_view context,
                  Anchor anchor, MatchKind kind, absl::string_view* match,
                  int nmatch);
+  TDFA* GetTDFA(int tracked, bool full);
 
   // Backtracking search: the gold standard against which the other
   // implementations are checked.  FOR TESTING ONLY.
@@ -495,6 +497,7 @@ class Prog {
     kMultiLiteral,
   };
   Accel accel_ = Accel::kNone;
+  size_t accel_lookahead_ = 0;
   ByteSetFinder first_byte_finder_;
   MultiLiteralFinder multi_literal_finder_;
 
