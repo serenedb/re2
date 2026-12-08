@@ -134,7 +134,7 @@ Prog::~Prog() {
   DeleteDFA(owned_longest_);
   DeleteDFA(owned_first_);
   if (prefix_foldcase_)
-    delete[] prefix_dfa_;
+    memory_.Deallocate(prefix_dfa_, 256 * sizeof(uint64_t));
 }
 
 typedef SparseSet Workq;
@@ -638,13 +638,13 @@ void Prog::Flatten() {
 
   // Finally, replace the old instructions with the new instructions.
   size_ = static_cast<int>(flat.size());
-  inst_ = PODArray<Inst>(size_);
+  inst_ = PODArray<Inst>(size_, memory_);
   memmove(inst_.data(), flat.data(), size_*sizeof inst_[0]);
 
   // Populate the list heads for BitState.
   // 512 instructions limits the memory footprint to 1KiB.
   if (size_ <= 512) {
-    list_heads_ = PODArray<uint16_t>(size_);
+    list_heads_ = PODArray<uint16_t>(size_, memory_);
     // 0xFF makes it more obvious if we try to look up a non-head.
     memset(list_heads_.data(), 0xFF, size_*sizeof list_heads_[0]);
     for (int i = 0; i < list_count_; ++i)
@@ -938,7 +938,8 @@ static const size_t kShiftDFAFinal = 9;
 
 // This function takes the prefix as std::string (i.e. not const std::string&
 // as normal) because it's going to clobber it, so a temporary is convenient.
-static uint64_t* BuildShiftDFA(std::string prefix) {
+static uint64_t* BuildShiftDFA(std::string prefix,
+                               const MemoryAllocator& memory) {
   // This constant is for convenience now and also for correctness later when
   // we clobber the prefix, but still need to know how long it was initially.
   const size_t size = prefix.size();
@@ -986,7 +987,9 @@ static uint64_t* BuildShiftDFA(std::string prefix) {
   // array of uint6_t; each array value will be multiplied by six in order to
   // avoid having to do so later in the hot loop as well as masking/shifting.
   // Credits for this technique: "Shift-based DFAs" on GitHub by Per Vognsen.
-  uint64_t* dfa = new uint64_t[256]{};
+  uint64_t* dfa =
+      static_cast<uint64_t*>(memory.Allocate(256 * sizeof(uint64_t)));
+  memset(dfa, 0, 256 * sizeof(uint64_t));
   // Record a transition from each state for each of the bytes of the prefix.
   // Note that all other input bytes go back to the initial state by default.
   for (size_t dcurr = 0; dcurr < size; ++dcurr) {
@@ -1098,7 +1101,7 @@ void Prog::ConfigurePrefixAccel(const std::string& prefix,
     // Use PrefixAccel_ShiftDFA().
     // ... and no more than nine bytes of the prefix. (See above for details.)
     prefix_size_ = std::min(prefix_size_, kShiftDFAFinal);
-    prefix_dfa_ = BuildShiftDFA(prefix.substr(0, prefix_size_));
+    prefix_dfa_ = BuildShiftDFA(prefix.substr(0, prefix_size_), memory_);
   } else {
     prefix_literal_ = prefix;
     prefix_finder_ = LiteralFinder(prefix_literal_);

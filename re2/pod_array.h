@@ -8,6 +8,8 @@
 #include <memory>
 #include <type_traits>
 
+#include "re2/memory.h"
+
 namespace re2 {
 
 template <typename T>
@@ -20,6 +22,9 @@ class PODArray {
       : ptr_() {}
   explicit PODArray(int len)
       : ptr_(std::allocator<T>().allocate(len), Deleter(len)) {}
+  PODArray(int len, const MemoryAllocator& memory)
+      : ptr_(static_cast<T*>(memory.Allocate(len * sizeof(T))),
+             Deleter(len, memory)) {}
 
   T* data() const {
     return ptr_.get();
@@ -39,12 +44,19 @@ class PODArray {
         : len_(0) {}
     explicit Deleter(int len)
         : len_(len) {}
+    Deleter(int len, const MemoryAllocator& memory)
+        : len_(len), memory_(memory) {}
 
     void operator()(T* ptr) const {
+      if (memory_.deallocate != nullptr) {
+        memory_.Deallocate(ptr, len_ * sizeof(T));
+        return;
+      }
       std::allocator<T>().deallocate(ptr, len_);
     }
 
     int len_;
+    MemoryAllocator memory_;
   };
 
   std::unique_ptr<T[], Deleter> ptr_;

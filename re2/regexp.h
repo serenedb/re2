@@ -97,6 +97,7 @@
 #include "absl/log/absl_check.h"
 #include "absl/log/absl_log.h"
 #include "absl/strings/string_view.h"
+#include "re2/memory.h"
 #include "util/utf.h"
 
 namespace re2 {
@@ -453,7 +454,9 @@ class Regexp {
   // stay within approximately max_mem bytes of memory.
   // If max_mem <= 0, a reasonable default is used.
   Prog* CompileToProg(int64_t max_mem);
+  Prog* CompileToProg(int64_t max_mem, const MemoryAllocator& memory);
   Prog* CompileToReverseProg(int64_t max_mem);
+  Prog* CompileToReverseProg(int64_t max_mem, const MemoryAllocator& memory);
 
   // Whether to expect this library to find exactly the same answer as PCRE
   // when running this regexp.  Most regexps do mimic PCRE exactly, but a few

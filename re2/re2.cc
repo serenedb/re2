@@ -456,7 +456,8 @@ void RE2::Init(absl::string_view pattern, const Options& options) {
   // Two thirds of the memory goes to the forward Prog,
   // one third to the reverse prog, because the forward
   // Prog has two DFAs but the reverse prog has one.
-  prog_ = suffix_regexp_->CompileToProg(options_.max_mem()*2/3);
+  prog_ = suffix_regexp_->CompileToProg(options_.max_mem()*2/3,
+                                        options_.memory());
   if (prog_ == NULL) {
     if (options_.log_errors())
       ABSL_LOG(ERROR) << "Error compiling '" << trunc(*pattern_) << "'";
@@ -518,7 +519,8 @@ void RE2::Init(absl::string_view pattern, const Options& options) {
 re2::Prog* RE2::ReverseProg() const {
   absl::call_once(rprog_once_, [](const RE2* re) {
     re->rprog_ =
-        re->suffix_regexp_->CompileToReverseProg(re->options_.max_mem() / 3);
+        re->suffix_regexp_->CompileToReverseProg(re->options_.max_mem() / 3,
+                                                 re->options_.memory());
     if (re->rprog_ != NULL)
       re->rprog_->set_thread_safe(re->options_.thread_safe());
     if (re->rprog_ == NULL) {
