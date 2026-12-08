@@ -336,6 +336,20 @@ class Regexp {
       return submany_;
   }
 
+  template <typename Pred>
+  bool AnyOp(Pred pred) {
+    std::vector<Regexp*> stack{this};
+    while (!stack.empty()) {
+      Regexp* re = stack.back();
+      stack.pop_back();
+      if (pred(re->op()))
+        return true;
+      for (int i = 0; i < re->nsub(); i++)
+        stack.push_back(re->sub()[i]);
+    }
+    return false;
+  }
+
   int min() {
     ABSL_DCHECK_EQ(op_, kRegexpRepeat);
     return min_;
