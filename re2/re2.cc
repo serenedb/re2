@@ -409,6 +409,7 @@ void RE2::Init(absl::string_view pattern, const Options& options) {
   has_full_match_set_ = false;
   plan_whole_ = false;
   class_run_ = false;
+  splits_runes_ = false;
   plan_min_size_ = 0;
   prefix_.clear();
   required_literal_.clear();
@@ -436,6 +437,11 @@ void RE2::Init(absl::string_view pattern, const Options& options) {
     error_arg_ = new std::string(status.error_arg());
     return;
   }
+  splits_runes_ =
+      options_.encoding() == Options::EncodingLatin1 ||
+      entire_regexp_->AnyOp([](RegexpOp op) {
+        return op == kRegexpAnyByte || op == kRegexpNoWordBoundary;
+      });
 
   bool foldcase;
   re2::Regexp* suffix;
