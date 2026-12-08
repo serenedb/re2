@@ -456,6 +456,23 @@ TEST(QuoteMeta, UTF8) {
                         "27\\\xc2\\\xb0");  // 2-byte utf8 -- a degree symbol.
 }
 
+TEST(RE2, SplitsRunes) {
+  EXPECT_FALSE(RE2("a.b").SplitsRunes());
+  EXPECT_FALSE(RE2("[^a]+|\\x{e9}").SplitsRunes());
+  EXPECT_FALSE(RE2("(?m)^\\bx\\b$").SplitsRunes());
+  EXPECT_TRUE(RE2("\\C").SplitsRunes());
+  EXPECT_TRUE(RE2("(x|y(\\C)+)*z").SplitsRunes());
+  EXPECT_TRUE(RE2("\\B").SplitsRunes());
+  EXPECT_TRUE(RE2("x|(y\\B)?").SplitsRunes());
+  EXPECT_TRUE(RE2("a.b", RE2::Latin1).SplitsRunes());
+  EXPECT_FALSE(RE2("(").SplitsRunes());
+
+  const absl::string_view text = "a\xc3\xa9";
+  absl::string_view match;
+  ASSERT_TRUE(RE2::PartialMatch(text, "(\\B)", &match));
+  EXPECT_EQ(match.data() - text.data(), 2);
+}
+
 TEST(QuoteMeta, HasNull) {
   std::string has_null;
 

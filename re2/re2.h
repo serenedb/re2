@@ -352,6 +352,8 @@ class RE2 {
   // to know about prefix_ and prefix_foldcase_.
   re2::Regexp* Regexp() const { return entire_regexp_; }
 
+  bool SplitsRunes() const { return splits_runes_; }
+
   /***** The array-based matching interface ******/
 
   // The functions here have names ending in 'N' and are used to implement
@@ -831,6 +833,7 @@ class RE2 {
   bool has_full_match_set_ : 1;
   bool plan_whole_ : 1;
   bool class_run_ : 1;            // regexp is a greedy run of ASCII bytes
+  bool splits_runes_ : 1;
   ByteSetFinder class_run_finder_;
   size_t plan_min_size_;
   std::string prefix_;            // required prefix (before suffix_regexp_)
