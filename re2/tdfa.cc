@@ -411,7 +411,7 @@ uintptr_t TDFA::Start(uint8_t inject, uint8_t ctx) {
   uintptr_t cur = start.load(std::memory_order_acquire);
   if (cur != 0)
     return cur;
-  absl::MutexLock lock(&mu_);
+  absl::MutexLock lock(mu_);
   cur = start.load(std::memory_order_relaxed);
   if (cur != 0)
     return cur;
@@ -426,7 +426,7 @@ uintptr_t TDFA::Start(uint8_t inject, uint8_t ctx) {
 }
 
 uintptr_t TDFA::Next(TState* s, int index, int c) {
-  absl::MutexLock lock(&mu_);
+  absl::MutexLock lock(mu_);
   return NextLocked(s, index, c);
 }
 
@@ -658,14 +658,14 @@ int Prog::SearchTDFA(absl::string_view text, absl::string_view context,
     return 0;
   bool anchored = anchor == kAnchored || anchor_start() || kind == kFullMatch;
   bool full = kind == kFullMatch || anchor_end();
-  int ngroups = inst_count(kInstCapture) / 2;
+  int ngroups = max_capture_group();
   absl::call_once(tdfa_once_, [this, ngroups] {
     tdfa_count_ = 2 * (ngroups + 1);
     tdfa_.reset(new std::atomic<TDFA*>[tdfa_count_]);
     for (int i = 0; i < tdfa_count_; i++)
       tdfa_[i].store(NULL, std::memory_order_relaxed);
   });
-  int tracked = std::max(1, std::min(nmatch, ngroups + 1));
+  int tracked = TrackedSubmatches(nmatch);
   std::atomic<TDFA*>& slot = tdfa_[2 * (tracked - 1) + full];
   TDFA* tdfa = slot.load(std::memory_order_acquire);
   if (tdfa == NULL) {
