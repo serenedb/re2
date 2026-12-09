@@ -3,6 +3,7 @@
 // license that can be found in the LICENSE file.
 
 #include <stdint.h>
+#include <string.h>
 
 #include <memory>
 #include <string>
@@ -165,6 +166,20 @@ TEST(TDFA, RE2MatchAgreesWithBacktracking) {
       }
     }
     re->Decref();
+  }
+}
+
+TEST(TDFA, TracksTheGroupsAfterAGroupThatCompilesAway) {
+  RE2 re("x(a){0}(b)");
+  ASSERT_TRUE(re.ok());
+  ASSERT_EQ(re.NumberOfCapturingGroups(), 2);
+  for (const char* text : {"xb", "zzxb"}) {
+    absl::string_view match[3];
+    ASSERT_TRUE(re.Match(text, 0, strlen(text), RE2::UNANCHORED, match, 3))
+        << text;
+    EXPECT_EQ(match[0], "xb") << text;
+    EXPECT_TRUE(match[1].data() == NULL) << text;
+    EXPECT_EQ(match[2], "b") << text;
   }
 }
 

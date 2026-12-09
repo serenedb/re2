@@ -607,6 +607,7 @@ void Prog::Flatten() {
   list_count_ = static_cast<int>(flatmap.size());
   for (int i = 0; i < kNumInst; i++)
     inst_count_[i] = 0;
+  max_capture_group_ = 0;
 
   // Fourth pass: Remaps outs to flat-ids.
   // Counts instructions by opcode.
@@ -615,6 +616,8 @@ void Prog::Flatten() {
     if (ip->opcode() != kInstAltMatch)  // handled in EmitList()
       ip->set_out(flatmap[ip->out()]);
     inst_count_[ip->opcode()]++;
+    if (ip->opcode() == kInstCapture)
+      max_capture_group_ = std::max(max_capture_group_, ip->cap() / 2);
   }
 
 #if !defined(NDEBUG)
