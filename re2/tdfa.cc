@@ -19,10 +19,12 @@
 #include "absl/numeric/bits.h"
 #include "absl/base/thread_annotations.h"
 #include "absl/container/flat_hash_map.h"
+#include "absl/strings/match.h"
 #include "absl/strings/string_view.h"
 #include "absl/synchronization/mutex.h"
 #include "re2/byte_set_finder.h"
 #include "re2/prog.h"
+#include "re2/re2.h"
 #include "re2/sparse_set.h"
 
 namespace re2 {
@@ -39,6 +41,18 @@ constexpr uint8_t kInjectAlways = 2;
 constexpr uint8_t kCtxBegin = 1;
 constexpr uint8_t kCtxNewline = 2;
 constexpr uint8_t kCtxWord = 4;
+
+constexpr size_t kSkippedDivisor = 8;
+constexpr size_t kPointCost = 6;
+constexpr size_t kCopiedDivisor = 4;
+constexpr size_t kUsefulDivisor = 4;
+constexpr int kWindow = 16;
+constexpr int kPlainTexts = 64;
+constexpr int kMaxPlainTexts = 65536;
+
+size_t Work(size_t pos, size_t stepped) {
+  return stepped + (pos - stepped) / kSkippedDivisor;
+}
 
 struct TState;
 
@@ -117,8 +131,10 @@ ABSL_ATTRIBUTE_NOINLINE const char* Run(const TState* s, uint8_t run,
   }
 }
 
+template <bool kCount>
 inline TState* StepPlain(TState* s, const char** pp, const char* end,
-                         const uint8_t* bytemap, uintptr_t* out) {
+                         const uint8_t* bytemap, uintptr_t* out,
+                         size_t* skipped) {
   const char* p = *pp;
   uintptr_t next = 0;
   while (p != end) {
@@ -133,7 +149,10 @@ inline TState* StepPlain(TState* s, const char** pp, const char* end,
     if ((next & kTagMask) != kRunTag)
       break;
     ++p;
-    p = Run(s, s->run.load(std::memory_order_acquire), p, end);
+    const char* q = Run(s, s->run.load(std::memory_order_acquire), p, end);
+    if constexpr (kCount)
+      *skipped += static_cast<size_t>(q - p);
+    p = q;
     next = 0;
   }
   *pp = p;
@@ -150,7 +169,16 @@ class TDFA {
   int Search(absl::string_view text, absl::string_view context, bool anchored,
              bool earliest, absl::string_view* match, int nmatch);
 
+  template <bool kResume>
+  int Scan(absl::string_view text, absl::string_view context, bool anchored,
+           bool earliest, absl::string_view* match, int nmatch,
+           RE2::SequentialMatcher* matcher);
+
  private:
+  static void Remember(RE2::SequentialMatcher* matcher, const TState* s,
+                       const char* const* regs, const char* begin,
+                       const char* p, size_t stepped);
+
   struct Expansion {
     std::vector<int> roots;
     std::vector<int16_t> slots;
@@ -411,7 +439,7 @@ uintptr_t TDFA::Start(uint8_t inject, uint8_t ctx) {
   uintptr_t cur = start.load(std::memory_order_acquire);
   if (cur != 0)
     return cur;
-  absl::MutexLock lock(&mu_);
+  absl::MutexLock lock(mu_);
   cur = start.load(std::memory_order_relaxed);
   if (cur != 0)
     return cur;
@@ -426,7 +454,7 @@ uintptr_t TDFA::Start(uint8_t inject, uint8_t ctx) {
 }
 
 uintptr_t TDFA::Next(TState* s, int index, int c) {
-  absl::MutexLock lock(&mu_);
+  absl::MutexLock lock(mu_);
   return NextLocked(s, index, c);
 }
 
@@ -523,32 +551,103 @@ void TDFA::Record(const int16_t* slots, const char* const* regs,
   }
 }
 
-int TDFA::Search(absl::string_view text, absl::string_view context,
-                 bool anchored, bool earliest, absl::string_view* match,
-                 int nmatch) {
+void TDFA::Remember(RE2::SequentialMatcher* matcher, const TState* s,
+                    const char* const* regs, const char* begin,
+                    const char* p, size_t stepped) {
+  using Matcher = RE2::SequentialMatcher;
+  matcher->remembered_++;
+  const size_t nregs = static_cast<size_t>(s->nregs);
+  const size_t pos = static_cast<size_t>(p - begin);
+  if (nregs > Matcher::kOffsets ||
+      (matcher->npoints_ != 0 &&
+       pos < matcher->points_[matcher->npoints_ - 1].pos + matcher->stride_))
+    return;
+  if (matcher->npoints_ == Matcher::kPoints ||
+      matcher->noffsets_ + nregs > Matcher::kOffsets) {
+    size_t kept = 0;
+    size_t offsets = 0;
+    for (size_t i = 1; i < matcher->npoints_; i += 2) {
+      Matcher::Point point = matcher->points_[i];
+      const size_t n = static_cast<size_t>(
+          static_cast<const TState*>(point.state)->nregs);
+      std::memmove(matcher->offsets_ + offsets, matcher->offsets_ + point.regs,
+                   n * sizeof(size_t));
+      point.regs = offsets;
+      offsets += n;
+      matcher->points_[kept++] = point;
+    }
+    matcher->npoints_ = kept;
+    matcher->noffsets_ = offsets;
+    matcher->stride_ *= 2;
+    if (offsets + nregs > Matcher::kOffsets ||
+        (kept != 0 && pos < matcher->points_[kept - 1].pos + matcher->stride_))
+      return;
+  }
+  matcher->points_[matcher->npoints_++] = {pos, stepped, matcher->noffsets_, s};
+  for (size_t r = 0; r < nregs; r++)
+    matcher->offsets_[matcher->noffsets_++] =
+        static_cast<size_t>(regs[r] - begin);
+}
+
+template <bool kResume>
+ABSL_ATTRIBUTE_ALWAYS_INLINE inline int TDFA::Scan(
+    absl::string_view text, absl::string_view context, bool anchored,
+    bool earliest, absl::string_view* match, int nmatch,
+    RE2::SequentialMatcher* matcher) {
   if (failed_.load(std::memory_order_relaxed))
     return -1;
   const char* p = text.data();
   const char* end = p + text.size();
-  uint8_t ctx = 0;
-  if (has_empty_) {
-    if (p == context.data())
-      ctx = kCtxBegin;
-    else
-      ctx = ContextAfter(static_cast<uint8_t>(p[-1]));
+  TState* s = NULL;
+  [[maybe_unused]] size_t skipped = 0;
+  [[maybe_unused]] const RE2::SequentialMatcher::Point* point = NULL;
+  if constexpr (kResume) {
+    matcher->noffsets_ = 0;
+    matcher->remembered_ = 0;
+    if (matcher->npoints_ != 0) {
+      point = &matcher->points_[matcher->npoints_ - 1];
+      s = static_cast<TState*>(const_cast<void*>(point->state));
+    }
   }
-  uintptr_t cur = Start(anchored ? kInjectOnce : kInjectAlways, ctx);
-  if (cur == 0)
-    return -1;
-  TState* s = Untag(cur);
+  if (s == NULL) {
+    uint8_t ctx = 0;
+    if (has_empty_) {
+      if (p == context.data())
+        ctx = kCtxBegin;
+      else
+        ctx = ContextAfter(static_cast<uint8_t>(p[-1]));
+    }
+    uintptr_t cur = Start(anchored ? kInjectOnce : kInjectAlways, ctx);
+    if (cur == 0)
+      return -1;
+    s = Untag(cur);
+  }
   const char* stack_regs[64];
   std::vector<const char*> heap_regs;
   size_t capacity = std::size(stack_regs) / 2;
   const char** regs = stack_regs;
   const char** spare = stack_regs + capacity;
+  if constexpr (kResume) {
+    if (point != NULL) {
+      const size_t nregs = static_cast<size_t>(s->nregs);
+      if (nregs > capacity) {
+        std::vector<const char*> grown(2 * nregs);
+        heap_regs.swap(grown);
+        capacity = nregs;
+        regs = heap_regs.data();
+        spare = heap_regs.data() + nregs;
+      }
+      for (size_t r = 0; r < nregs; r++)
+        regs[r] = p + matcher->offsets_[point->regs + r];
+      matcher->noffsets_ = point->regs + nregs;
+      p += point->pos;
+      skipped = point->pos - point->stepped;
+    }
+  }
   const uint8_t* bytemap = prog_->bytemap();
   const bool accel = prog_->can_prefix_accel();
   bool matched = false;
+  [[maybe_unused]] size_t horizon = 0;
   while (!s->dead && p != end) {
     if (accel && s->idle) {
       const char* q =
@@ -556,6 +655,11 @@ int TDFA::Search(absl::string_view text, absl::string_view context,
       if (q == NULL)
         q = end;
       if (q != p) {
+        if constexpr (kResume) {
+          horizon = static_cast<size_t>(q - text.data()) +
+                    prog_->accel_lookahead();
+          skipped += static_cast<size_t>(q - p);
+        }
         p = q;
         uint8_t skipped_ctx = 0;
         if (has_empty_)
@@ -570,7 +674,8 @@ int TDFA::Search(absl::string_view text, absl::string_view context,
     }
     while (p != end) {
       uintptr_t next;
-      s = StepPlain(s, &p, end, bytemap, &next);
+      s = StepPlain<kResume>(s, &p, end, bytemap, &next,
+                             kResume ? &skipped : nullptr);
       if (p == end)
         break;
       int c = static_cast<uint8_t>(*p);
@@ -606,9 +711,19 @@ int TDFA::Search(absl::string_view text, absl::string_view context,
         s = Untag(next);
       }
       ++p;
+      if constexpr (kResume) {
+        if ((next & (kEdgeTag | kSpecialTag)) == kEdgeTag && !matched &&
+            static_cast<size_t>(p - text.data()) >= horizon)
+          Remember(matcher, s, regs, text.data(), p,
+                   static_cast<size_t>(p - text.data()) - skipped);
+      }
       if (next & kSpecialTag)
         break;
     }
+  }
+  if constexpr (kResume) {
+    matcher->end_ = static_cast<size_t>(p - text.data());
+    matcher->stepped_ = matcher->end_ - skipped;
   }
   if (!s->dead) {
     int c = end < context.data() + context.size() ? static_cast<uint8_t>(*end)
@@ -644,28 +759,22 @@ void Prog::DeleteTDFA() {
     delete tdfa_[i].load(std::memory_order_relaxed);
 }
 
-int Prog::SearchTDFA(absl::string_view text, absl::string_view context,
-                     Anchor anchor, MatchKind kind, absl::string_view* match,
-                     int nmatch) {
-  if (kind == kLongestMatch || kind == kManyMatch ||
-      tdfa_budget_.load(std::memory_order_relaxed) < 0)
-    return -1;
-  if (context.data() == NULL)
-    context = text;
-  if (anchor_start() && BeginPtr(context) != BeginPtr(text))
-    return 0;
-  if (anchor_end() && EndPtr(context) != EndPtr(text))
-    return 0;
-  bool anchored = anchor == kAnchored || anchor_start() || kind == kFullMatch;
-  bool full = kind == kFullMatch || anchor_end();
-  int ngroups = inst_count(kInstCapture) / 2;
+int TDFA::Search(absl::string_view text, absl::string_view context,
+                 bool anchored, bool earliest, absl::string_view* match,
+                 int nmatch) {
+  return Scan<false>(text, context, anchored, earliest, match, nmatch, NULL);
+}
+
+ABSL_ATTRIBUTE_ALWAYS_INLINE TDFA* Prog::GetTDFA(int tracked, bool full) {
+  if (tdfa_budget_.load(std::memory_order_relaxed) < 0)
+    return NULL;
+  int ngroups = max_capture_group();
   absl::call_once(tdfa_once_, [this, ngroups] {
     tdfa_count_ = 2 * (ngroups + 1);
     tdfa_.reset(new std::atomic<TDFA*>[tdfa_count_]);
     for (int i = 0; i < tdfa_count_; i++)
       tdfa_[i].store(NULL, std::memory_order_relaxed);
   });
-  int tracked = std::max(1, std::min(nmatch, ngroups + 1));
   std::atomic<TDFA*>& slot = tdfa_[2 * (tracked - 1) + full];
   TDFA* tdfa = slot.load(std::memory_order_acquire);
   if (tdfa == NULL) {
@@ -675,6 +784,26 @@ int Prog::SearchTDFA(absl::string_view text, absl::string_view context,
                                      std::memory_order_acq_rel))
       tdfa = created.release();
   }
+  return tdfa;
+}
+
+int Prog::SearchTDFA(absl::string_view text, absl::string_view context,
+                     Anchor anchor, MatchKind kind, absl::string_view* match,
+                     int nmatch) {
+  if (kind == kLongestMatch || kind == kManyMatch)
+    return -1;
+  if (context.data() == NULL)
+    context = text;
+  if (anchor_start() && BeginPtr(context) != BeginPtr(text))
+    return 0;
+  if (anchor_end() && EndPtr(context) != EndPtr(text))
+    return 0;
+  bool anchored = anchor == kAnchored || anchor_start() || kind == kFullMatch;
+  bool full = kind == kFullMatch || anchor_end();
+  int tracked = TrackedSubmatches(nmatch);
+  TDFA* tdfa = GetTDFA(tracked, full);
+  if (tdfa == NULL)
+    return -1;
   std::vector<absl::string_view> scratch;
   absl::string_view* out = match;
   if (nmatch < tracked) {
@@ -692,6 +821,103 @@ int Prog::SearchTDFA(absl::string_view text, absl::string_view context,
       match[i] = absl::string_view();
   }
   return found;
+}
+
+RE2::SequentialMatcher::SequentialMatcher(const RE2& re, int nsubmatch)
+    : re_(re),
+      tdfa_(NULL),
+      prefixlen_(re.prefix_.size()),
+      npoints_(0),
+      noffsets_(0),
+      stride_(1),
+      nsubmatch_(nsubmatch),
+      tracked_(0),
+      end_(0),
+      stepped_(0),
+      remembered_(0),
+      saved_(0),
+      total_(0),
+      cost_(0),
+      texts_(0),
+      plain_(0),
+      plain_period_(kPlainTexts),
+      anchored_(false) {
+  if (!re.ok() || re.longest_match_ || re.class_run_ || nsubmatch < 2 ||
+      re.num_captures_ == 0)
+    return;
+  Prog* prog = re.prog_;
+  if (prefixlen_ != 0 && prog->anchor_start())
+    return;
+  anchored_ = prog->anchor_start() || prefixlen_ != 0;
+  if (prog->anchor_end() && !anchored_)
+    return;
+  if (anchored_ && re.OnePassRuns(nsubmatch))
+    return;
+  tracked_ = prog->TrackedSubmatches(nsubmatch);
+  tdfa_ = prog->GetTDFA(tracked_, prog->anchor_end());
+}
+
+bool RE2::SequentialMatcher::MatchTDFA(absl::string_view text,
+                                       absl::string_view* submatch) {
+  const size_t prefixlen = prefixlen_;
+  size_t keep = 0;
+  size_t common = 0;
+  if (npoints_ != 0) {
+    common = absl::FindLongestCommonPrefix(seen_, text).size();
+    while (keep < npoints_ && prefixlen + points_[keep].pos <= common)
+      keep++;
+  }
+  if (prefixlen != 0 ? keep == 0 && !re_.MatchesPrefix(text)
+                     : !anchored_ && re_.MissesRequired(text))
+    return false;
+  if (keep == 0) {
+    stride_ = 1;
+    noffsets_ = 0;
+  }
+  npoints_ = keep;
+  const size_t saved =
+      keep == 0 ? 0 : Work(points_[keep - 1].pos, points_[keep - 1].stepped);
+  const int found = tdfa_->Scan<true>(
+      absl::string_view(text.data() + prefixlen, text.size() - prefixlen), text,
+      anchored_, false, submatch, tracked_, this);
+  if (found < 0) {
+    tdfa_ = NULL;
+    return re_.Match(text, 0, text.size(), UNANCHORED, submatch, nsubmatch_);
+  }
+  const size_t covered =
+      npoints_ == 0 ? 0 : prefixlen + points_[npoints_ - 1].pos;
+  seen_.resize(std::min(common, covered));
+  const size_t copied = covered - seen_.size();
+  seen_.append(text.data() + seen_.size(), copied);
+  Account(saved, copied);
+  if (found == 0)
+    return false;
+  if (prefixlen != 0)
+    submatch[0] = absl::string_view(submatch[0].data() - prefixlen,
+                                    submatch[0].size() + prefixlen);
+  for (int i = tracked_; i < nsubmatch_; i++)
+    submatch[i] = absl::string_view();
+  return true;
+}
+
+void RE2::SequentialMatcher::Account(size_t saved, size_t copied) {
+  saved_ += saved;
+  total_ += Work(end_, stepped_);
+  cost_ += kPointCost * remembered_ + copied / kCopiedDivisor;
+  if (++texts_ != kWindow)
+    return;
+  if (saved_ * kUsefulDivisor >= total_ || saved_ >= cost_) {
+    plain_period_ = kPlainTexts;
+  } else {
+    plain_ = plain_period_;
+    plain_period_ = std::min(plain_period_ * 2, kMaxPlainTexts);
+    npoints_ = 0;
+    seen_.clear();
+  }
+  saved_ = 0;
+  total_ = 0;
+  cost_ = 0;
+  texts_ = 0;
 }
 
 }  // namespace re2

@@ -232,6 +232,7 @@ namespace re2 {
 class Prog;
 class Regexp;
 class SegmentPlan;
+class TDFA;
 struct FullMatchSet;
 template <size_t kCapacity>
 class BasicMultiLiteralFinder;
@@ -250,6 +251,8 @@ class RE2 {
 
   // Defined in set.h.
   class Set;
+
+  class SequentialMatcher;
 
   enum ErrorCode {
     NoError = 0,
@@ -348,6 +351,8 @@ class RE2 {
   // Returns entire_regexp_ so that callers don't need
   // to know about prefix_ and prefix_foldcase_.
   re2::Regexp* Regexp() const { return entire_regexp_; }
+
+  bool SplitsRunes() const { return splits_runes_; }
 
   /***** The array-based matching interface ******/
 
@@ -802,6 +807,9 @@ class RE2 {
 
   bool MatchPlan(absl::string_view subtext, absl::string_view* submatch,
                  int nsubmatch) const;
+  bool MatchesPrefix(absl::string_view text) const;
+  bool MissesRequired(absl::string_view text) const;
+  bool OnePassRuns(int nsubmatch) const;
   bool MatchImpl(absl::string_view text, size_t startpos, size_t endpos,
                  Anchor re_anchor, absl::string_view* submatch,
                  int nsubmatch) const;
@@ -825,6 +833,7 @@ class RE2 {
   bool has_full_match_set_ : 1;
   bool plan_whole_ : 1;
   bool class_run_ : 1;            // regexp is a greedy run of ASCII bytes
+  bool splits_runes_ : 1;
   ByteSetFinder class_run_finder_;
   size_t plan_min_size_;
   std::string prefix_;            // required prefix (before suffix_regexp_)
@@ -846,6 +855,59 @@ class RE2 {
 
   re2::BasicMultiLiteralFinder<128>* required_set_;
   re2::FullMatchSet* full_match_set_;
+};
+
+class RE2::SequentialMatcher {
+ public:
+  SequentialMatcher(const RE2& re, int nsubmatch);
+  SequentialMatcher(const SequentialMatcher&) = delete;
+  SequentialMatcher& operator=(const SequentialMatcher&) = delete;
+
+  bool Match(absl::string_view text, absl::string_view* submatch) {
+    if (tdfa_ == NULL || plain_ != 0) {
+      plain_ -= plain_ != 0;
+      return re_.Match(text, 0, text.size(), UNANCHORED, submatch, nsubmatch_);
+    }
+    return MatchTDFA(text, submatch);
+  }
+
+ private:
+  friend class TDFA;
+
+  static constexpr size_t kPoints = 16;
+  static constexpr size_t kOffsets = 64;
+
+  struct Point {
+    size_t pos;
+    size_t stepped;
+    size_t regs;
+    const void* state;
+  };
+
+  bool MatchTDFA(absl::string_view text, absl::string_view* submatch);
+  void Account(size_t saved, size_t copied);
+
+  const RE2& re_;
+  TDFA* tdfa_;
+  std::string seen_;
+  size_t prefixlen_;
+  size_t npoints_;
+  size_t noffsets_;
+  size_t stride_;
+  int nsubmatch_;
+  int tracked_;
+  size_t end_;
+  size_t stepped_;
+  size_t remembered_;
+  size_t saved_;
+  size_t total_;
+  size_t cost_;
+  int texts_;
+  int plain_;
+  int plain_period_;
+  bool anchored_;
+  Point points_[kPoints];
+  size_t offsets_[kOffsets];
 };
 
 /***** Implementation details *****/
