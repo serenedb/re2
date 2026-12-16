@@ -244,6 +244,9 @@ class Prog {
   size_t bit_state_text_max_size() { return bit_state_text_max_size_; }
   int64_t dfa_mem() { return dfa_mem_; }
   void set_dfa_mem(int64_t dfa_mem) { dfa_mem_ = dfa_mem; }
+
+  const MemoryAllocator& memory() const { return memory_; }
+  void set_memory(const MemoryAllocator& memory) { memory_ = memory; }
   bool thread_safe() { return thread_safe_; }
   void set_thread_safe(bool b) { thread_safe_ = b; }
 
@@ -502,6 +505,7 @@ class Prog {
   PODArray<Inst> inst_;              // pointer to instruction array
   PODArray<uint8_t> onepass_nodes_;  // data for OnePass nodes
 
+  MemoryAllocator memory_;
   int64_t dfa_mem_;         // Maximum memory for DFAs.
   DFA<true>* dfa_first_;    // DFA cached for kFirstMatch/kManyMatch
   DFA<true>* dfa_longest_;  // DFA cached for kLongestMatch/kFullMatch

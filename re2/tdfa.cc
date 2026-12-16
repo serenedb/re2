@@ -46,16 +46,22 @@ struct TEdge {
   TState* to;
   int nregs;
   bool match;
+  uint16_t nslots;
 
   int16_t* src() { return reinterpret_cast<int16_t*>(this + 1); }
   const int16_t* src() const {
     return reinterpret_cast<const int16_t*>(this + 1);
   }
   const int16_t* match_slots() const { return src() + nregs; }
+  size_t Bytes() const {
+    return sizeof(TEdge) + (nregs + nslots) * sizeof(int16_t);
+  }
 };
 
 struct EdgeDeleter {
-  void operator()(TEdge* e) const { ::operator delete(e); }
+  const MemoryAllocator* memory;
+
+  void operator()(TEdge* e) const { memory->Deallocate(e, e->Bytes()); }
 };
 
 constexpr uint8_t kRunUnknown = 0;
@@ -87,9 +93,12 @@ struct TState {
 };
 
 struct StateDeleter {
+  const MemoryAllocator* memory;
+  size_t size;
+
   void operator()(TState* s) const {
     s->~TState();
-    ::operator delete(s);
+    memory->Deallocate(s, size);
   }
 };
 
@@ -365,8 +374,10 @@ uintptr_t TDFA::Publish(const Expansion& x, uint8_t inject, uint8_t ctx,
         return 0;
       }
       size_t ntrans = 2 * static_cast<size_t>(nclass_) + 1;
-      std::unique_ptr<TState, StateDeleter> s(new (::operator new(
-          sizeof(TState) + ntrans * sizeof(std::atomic<uintptr_t>))) TState);
+      size_t bytes = sizeof(TState) + ntrans * sizeof(std::atomic<uintptr_t>);
+      std::unique_ptr<TState, StateDeleter> s(
+          new (prog_->memory().Allocate(bytes)) TState,
+          StateDeleter{&prog_->memory(), bytes});
       for (size_t i = 0; i < ntrans; i++)
         new (&s->next()[i]) std::atomic<uintptr_t>(kUnbuilt);
       s->roots = x.roots;
@@ -393,10 +404,12 @@ uintptr_t TDFA::Publish(const Expansion& x, uint8_t inject, uint8_t ctx,
   if (!Charge(static_cast<int64_t>(size)))
     return 0;
   std::unique_ptr<TEdge, EdgeDeleter> edge(
-      new (::operator new(size)) TEdge);
+      new (prog_->memory().Allocate(size)) TEdge,
+      EdgeDeleter{&prog_->memory()});
   edge->to = to;
   edge->nregs = static_cast<int>(src.size());
   edge->match = x.match;
+  edge->nslots = static_cast<uint16_t>(nslots);
   std::copy(src.begin(), src.end(), edge->src());
   std::copy(x.match_slots.begin(), x.match_slots.begin() + nslots,
             edge->src() + src.size());

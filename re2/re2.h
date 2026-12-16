@@ -222,6 +222,7 @@
 #include "absl/strings/string_view.h"
 #include "re2/byte_set_finder.h"
 #include "re2/literal_finder.h"
+#include "re2/memory.h"
 #include "re2/stringpiece.h"
 
 #if defined(__APPLE__)
@@ -708,6 +709,9 @@ class RE2 {
     int64_t max_mem() const { return max_mem_; }
     void set_max_mem(int64_t m) { max_mem_ = m; }
 
+    const MemoryAllocator& memory() const { return memory_; }
+    void set_memory(const MemoryAllocator& memory) { memory_ = memory; }
+
     Encoding encoding() const { return encoding_; }
     void set_encoding(Encoding encoding) { encoding_ = encoding; }
 
@@ -758,6 +762,7 @@ class RE2 {
 
    private:
     int64_t max_mem_;
+    MemoryAllocator memory_;
     Encoding encoding_;
     bool posix_syntax_;
     bool longest_match_;
