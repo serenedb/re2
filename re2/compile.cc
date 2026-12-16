@@ -17,6 +17,7 @@
 #include <utility>
 #include <vector>
 
+#include "absl/cleanup/cleanup.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/log/absl_check.h"
 #include "absl/log/absl_log.h"
@@ -1138,6 +1139,7 @@ Prog* Compiler::Compile(Regexp* re, bool reversed, int64_t max_mem,
   Regexp* sre = re->Simplify();
   if (sre == NULL)
     return NULL;
+  absl::Cleanup release = [&] { sre->Decref(); };
 
   // Record whether prog is anchored, removing the anchors.
   // (They get in the way of other optimizations.)
@@ -1146,7 +1148,6 @@ Prog* Compiler::Compile(Regexp* re, bool reversed, int64_t max_mem,
 
   // Generate fragment for entire regexp.
   Frag all = c.WalkExponential(sre, Frag(), 2*c.max_ninst_);
-  sre->Decref();
   if (c.failed_)
     return NULL;
 
@@ -1257,9 +1258,9 @@ Prog* Compiler::CompileSet(Regexp* re, RE2::Anchor anchor, int64_t max_mem) {
   Regexp* sre = re->Simplify();
   if (sre == NULL)
     return NULL;
+  absl::Cleanup release = [&] { sre->Decref(); };
 
   Frag all = c.WalkExponential(sre, Frag(), 2*c.max_ninst_);
-  sre->Decref();
   if (c.failed_)
     return NULL;
 
