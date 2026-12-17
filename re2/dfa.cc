@@ -1237,7 +1237,7 @@ DFA<kThreadSafe>::RWLocker::~RWLocker() {
 // with or cache pollution caused by other threads.
 
 template <bool kThreadSafe>
-void DFA<kThreadSafe>::ResetCache(RWLocker* cache_lock) {
+[[gnu::noinline]] void DFA<kThreadSafe>::ResetCache(RWLocker* cache_lock) {
   // Re-acquire the cache_mutex_ for writing (exclusive use).
   cache_lock->LockForWriting();
 
@@ -1321,7 +1321,7 @@ DFA<kThreadSafe>::StateSaver::~StateSaver() {
 }
 
 template <bool kThreadSafe>
-typename DFA<kThreadSafe>::State* DFA<kThreadSafe>::StateSaver::Restore() {
+[[gnu::noinline]] typename DFA<kThreadSafe>::State* DFA<kThreadSafe>::StateSaver::Restore() {
   if (is_special_)
     return special_;
   Locker l(dfa_->mutex_);
