@@ -121,6 +121,7 @@ Prog::Prog()
     list_count_(0),
     bit_state_text_max_size_(0),
     dfa_mem_(0),
+    min_dfa_mem_(0),
     dfa_first_(NULL),
     dfa_longest_(NULL),
     owned_first_(NULL),

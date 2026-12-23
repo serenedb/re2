@@ -234,6 +234,10 @@ class DFA {
   // L >= mutex_
   void StateToWorkq(State* s, Workq* q);
 
+  // Reports whether to go on.  If the text searched was not worth the
+  // transitions computed for it, pauses the DFA.
+  bool PaysOff();
+
   // Runs a State on a given byte, returning the next state.
   State* RunStateOnByteUnlocked(State*, int);  // cache_mutex_.r <= L < mutex_
   State* RunStateOnByte(State*, int);          // L >= mutex_
@@ -311,9 +315,11 @@ class DFA {
   // The generic search loop, inlined to create specialized versions.
   // cache_mutex_.r <= L < mutex_
   // Might unlock and relock cache_mutex_ via params->cache_lock.
+  // If guarded, gives up when the DFA does not pay off.
   template <bool can_prefix_accel,
             bool want_earliest_match,
-            bool run_forward>
+            bool run_forward,
+            bool guarded = false>
   inline bool InlinedSearchLoop(SearchParams* params);
 
   // The specialized versions of InlinedSearchLoop.  The three letters
@@ -329,6 +335,10 @@ class DFA {
   bool SearchTFT(SearchParams* params);
   bool SearchTTF(SearchParams* params);
   bool SearchTTT(SearchParams* params);
+
+  // All specialized versions, indexed by their parameters.
+  using SearchLoop = bool (DFA::*)(SearchParams*);
+  static const SearchLoop* SearchLoops(bool guarded);
 
   // The main search loop: calls an appropriate specialized version of
   // InlinedSearchLoop.
@@ -367,6 +377,27 @@ class DFA {
   int64_t state_budget_;   // Amount of memory remaining for new States.
   StateSet state_cache_;   // All States computed so far.
   StartInfo start_[kMaxStart];
+
+  // Computing a transition costs more than the NFA needs for a byte, so a DFA
+  // that does it for nearly every byte is slower than the NFA.  With more than
+  // max_mem (see Prog::min_dfa_mem) it has to pay off: once the transitions
+  // computed cost it an allowance more than the NFA would have needed for the
+  // text, the text that follows is left to the NFA, kPause times as much, and
+  // the next allowance is twice as large.  So it loses little at any time, and
+  // learns whatever a long search can use.  Work is counted in instructions
+  // visited.
+  static constexpr int64_t kBytesPerTransition = 3;
+  static constexpr int64_t kFirstAllowance = 2;  // In program sizes.
+  static constexpr int64_t kPause = 64;
+  static constexpr int64_t kLongPause = 512;
+  bool guarded_ = false;            // Whether it has to pay off.
+  const SearchLoop* loops_ = NULL;  // The specialized versions it uses.
+  int64_t trusted_budget_ = 0;  // State memory within max_mem.
+  int64_t allowance_ = 0;       // Work it may be behind.
+  int64_t work_ = 0;            // Work done since the last verdict,
+  int64_t computed_ = 0;        // on this many transitions,
+  int64_t searched_ = 0;        // for this many bytes.
+  int64_t paused_ = 0;          // Bytes still left to the NFA.
 
   DFA(const DFA&) = delete;
   DFA& operator=(const DFA&) = delete;
@@ -455,6 +486,11 @@ DFA<kThreadSafe>::DFA(Prog* prog, Prog::MatchKind kind, int64_t max_mem)
     mem_budget_(max_mem) {
   if (ExtraDebug)
     absl::FPrintF(stderr, "\nkind %d\n%s\n", kind_, prog_->DumpUnanchored());
+  int64_t extra = 0;
+  if (!kThreadSafe && kind_ != Prog::kManyMatch)
+    extra = std::max<int64_t>(prog_->min_dfa_mem() - max_mem, 0);
+  mem_budget_ += extra;
+
   int nmark = 0;
   if (kind_ == Prog::kLongestMatch)
     nmark = prog_->size();
@@ -489,6 +525,12 @@ DFA<kThreadSafe>::DFA(Prog* prog, Prog::MatchKind kind, int64_t max_mem)
     init_failed_ = true;
     return;
   }
+
+  guarded_ = extra > 0;
+  loops_ = SearchLoops(guarded_);
+  if (state_budget_ - extra >= 20*one_state)
+    trusted_budget_ = state_budget_ - extra;
+  allowance_ = kFirstAllowance*prog_->size();
 
   q0_ = new Workq(prog_->size(), nmark);
   q1_ = new Workq(prog_->size(), nmark);
@@ -1052,6 +1094,31 @@ void DFA<kThreadSafe>::RunWorkqOnByte(Workq* oldq, Workq* newq,
                   DumpWorkq(oldq), c, flag, DumpWorkq(newq), *ismatch);
 }
 
+template <bool kThreadSafe>
+bool DFA<kThreadSafe>::PaysOff() {
+  const int64_t worth = work_/computed_ * (searched_/kBytesPerTransition);
+  if (worth < work_ && work_ - worth < allowance_)
+    return true;
+  const bool pays = worth >= work_;
+  if (pays) {
+    allowance_ = kFirstAllowance*prog_->size();
+  } else {
+    // The DFA of a list has at most as many states as the program has
+    // instructions, and room for a good part of them.  One with more or with
+    // larger states is not going to be complete soon.
+    const int64_t nstate = state_cache_.size();
+    const int64_t used = state_budget_ - mem_budget_;
+    const bool converges = nstate < prog_->size() &&
+                           used/nstate*prog_->size() < 4*state_budget_;
+    allowance_ *= 2;
+    paused_ = (converges ? kPause : kLongPause)*searched_;
+  }
+  work_ = 0;
+  computed_ = 0;
+  searched_ = 0;
+  return pays;
+}
+
 // Processes input byte c in state, returning new state.
 // Caller does not hold mutex.
 template <bool kThreadSafe>
@@ -1136,6 +1203,11 @@ typename DFA<kThreadSafe>::State* DFA<kThreadSafe>::RunStateOnByte(
   }
   bool ismatch = false;
   RunWorkqOnByte(q0_, q1_, c, afterflag, &ismatch);
+  if (guarded_) {
+    work_ += static_cast<SparseSet*>(q0_)->size() +
+             static_cast<SparseSet*>(q1_)->size();
+    computed_++;
+  }
   using std::swap;
   swap(q0_, q1_);
 
@@ -1402,8 +1474,17 @@ template <bool kThreadSafe>
 template <bool kThreadSafe>
 template <bool can_prefix_accel,
           bool want_earliest_match,
-          bool run_forward>
+          bool run_forward,
+          bool guarded>
 inline bool DFA<kThreadSafe>::InlinedSearchLoop(SearchParams* params) {
+  if constexpr (guarded) {
+    if (paused_ > 0) {
+      paused_ -= static_cast<int64_t>(params->text.size()) + 1;
+      params->failed = true;
+      return false;
+    }
+  }
+
   State* start = params->start;
   const uint8_t* bp = BytePtr(params->text.data());  // start of text
   const uint8_t* p = bp;                             // text scanning point
@@ -1414,6 +1495,13 @@ inline bool DFA<kThreadSafe>::InlinedSearchLoop(SearchParams* params) {
     using std::swap;
     swap(p, ep);
   }
+  const uint8_t* countp = p;                         // p at last count
+  const auto count = [&] {
+    if constexpr (guarded) {
+      searched_ += run_forward ? p - countp : countp - p;
+      countp = p;
+    }
+  };
 
   const uint8_t* bytemap = prog_->bytemap();
   const uint8_t* lastmatch = NULL;   // most recent matching position in text
@@ -1483,6 +1571,16 @@ inline bool DFA<kThreadSafe>::InlinedSearchLoop(SearchParams* params) {
 
     State* ns = s->next_[bytemap[c]].load(kAcquire);
     if (ns == NULL) {
+      if constexpr (guarded) {
+        if (work_ >= allowance_ &&
+            state_budget_ - mem_budget_ >= trusted_budget_) {
+          count();
+          if (!PaysOff()) {
+            params->failed = true;
+            return false;
+          }
+        }
+      }
       ns = RunStateOnByteUnlocked(s, c);
       if (ns == NULL) {
         // After we reset the cache, we hold cache_mutex exclusively,
@@ -1525,6 +1623,7 @@ inline bool DFA<kThreadSafe>::InlinedSearchLoop(SearchParams* params) {
       }
     }
     if (ns <= SpecialStateMax) {
+      count();
       if (ns == DeadState) {
         params->ep = reinterpret_cast<const char*>(lastmatch);
         return matched;
@@ -1554,11 +1653,13 @@ inline bool DFA<kThreadSafe>::InlinedSearchLoop(SearchParams* params) {
         }
       }
       if (want_earliest_match) {
+        count();
         params->ep = reinterpret_cast<const char*>(lastmatch);
         return true;
       }
     }
   }
+  count();
 
   // Process one more byte to see if it triggers a match.
   // (Remember, matches are delayed one byte.)
@@ -1663,10 +1764,11 @@ bool DFA<kThreadSafe>::SearchTTT(SearchParams* params) {
 // For performance, calls the appropriate specialized version
 // of InlinedSearchLoop.
 template <bool kThreadSafe>
-bool DFA<kThreadSafe>::FastSearchLoop(SearchParams* params) {
-  // Because the methods are private, the Searches array
+const typename DFA<kThreadSafe>::SearchLoop* DFA<kThreadSafe>::SearchLoops(
+    bool guarded) {
+  // Because the methods are private, the arrays
   // cannot be declared at top level.
-  static bool (DFA::*Searches[])(SearchParams*) = {
+  static constexpr SearchLoop Searches[] = {
     &DFA::SearchFFF,
     &DFA::SearchFFT,
     &DFA::SearchFTF,
@@ -1676,11 +1778,29 @@ bool DFA<kThreadSafe>::FastSearchLoop(SearchParams* params) {
     &DFA::SearchTTF,
     &DFA::SearchTTT,
   };
+  if constexpr (!kThreadSafe) {
+    static constexpr SearchLoop Guarded[] = {
+      &DFA::InlinedSearchLoop<false, false, false, true>,
+      &DFA::InlinedSearchLoop<false, false, true, true>,
+      &DFA::InlinedSearchLoop<false, true, false, true>,
+      &DFA::InlinedSearchLoop<false, true, true, true>,
+      &DFA::InlinedSearchLoop<true, false, false, true>,
+      &DFA::InlinedSearchLoop<true, false, true, true>,
+      &DFA::InlinedSearchLoop<true, true, false, true>,
+      &DFA::InlinedSearchLoop<true, true, true, true>,
+    };
+    if (guarded)
+      return Guarded;
+  }
+  return Searches;
+}
 
+template <bool kThreadSafe>
+bool DFA<kThreadSafe>::FastSearchLoop(SearchParams* params) {
   int index = 4 * params->can_prefix_accel +
               2 * params->want_earliest_match +
               1 * params->run_forward;
-  return (this->*Searches[index])(params);
+  return (this->*loops_[index])(params);
 }
 
 
