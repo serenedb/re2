@@ -11,6 +11,7 @@
 
 #include <stdint.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstring>
 #include <functional>
@@ -240,6 +241,10 @@ class Prog {
   void set_reversed(bool reversed) { reversed_ = reversed; }
   int list_count() { return list_count_; }
   int inst_count(InstOp op) { return inst_count_[op]; }
+  int max_capture_group() { return max_capture_group_; }
+  int TrackedSubmatches(int nmatch) {
+    return std::max(1, std::min(nmatch, max_capture_group_ + 1));
+  }
   uint16_t* list_heads() { return list_heads_.data(); }
   size_t bit_state_text_max_size() { return bit_state_text_max_size_; }
   int64_t dfa_mem() { return dfa_mem_; }
@@ -264,6 +269,7 @@ class Prog {
   int bytemap_range() { return bytemap_range_; }
   const uint8_t* bytemap() { return bytemap_; }
   bool can_prefix_accel() { return accel_ != Accel::kNone; }
+  size_t accel_lookahead() const { return accel_lookahead_; }
   bool literal_prefix_accel() {
     return accel_ == Accel::kLiteral || accel_ == Accel::kFoldCase;
   }
@@ -388,6 +394,7 @@ class Prog {
   int SearchTDFA(absl::string_view text, absl::string_view context,
                  Anchor anchor, MatchKind kind, absl::string_view* match,
                  int nmatch);
+  TDFA* GetTDFA(int tracked, bool full);
 
   // Backtracking search: the gold standard against which the other
   // implementations are checked.  FOR TESTING ONLY.
@@ -490,11 +497,13 @@ class Prog {
     kMultiLiteral,
   };
   Accel accel_ = Accel::kNone;
+  size_t accel_lookahead_ = 0;
   ByteSetFinder first_byte_finder_;
   MultiLiteralFinder multi_literal_finder_;
 
   int list_count_;                  // count of lists (see above)
   int inst_count_[kNumInst];        // count of instructions by opcode
+  int max_capture_group_ = 0;
   PODArray<uint16_t> list_heads_;   // sparse array enumerating list heads
                                     // not populated if size_ is overly large
   size_t bit_state_text_max_size_;  // upper bound (inclusive) on text.size()

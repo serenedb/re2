@@ -607,6 +607,7 @@ void Prog::Flatten() {
   list_count_ = static_cast<int>(flatmap.size());
   for (int i = 0; i < kNumInst; i++)
     inst_count_[i] = 0;
+  max_capture_group_ = 0;
 
   // Fourth pass: Remaps outs to flat-ids.
   // Counts instructions by opcode.
@@ -615,6 +616,8 @@ void Prog::Flatten() {
     if (ip->opcode() != kInstAltMatch)  // handled in EmitList()
       ip->set_out(flatmap[ip->out()]);
     inst_count_[ip->opcode()]++;
+    if (ip->opcode() == kInstCapture)
+      max_capture_group_ = std::max(max_capture_group_, ip->cap() / 2);
   }
 
 #if !defined(NDEBUG)
@@ -1065,8 +1068,10 @@ void Prog::ConfigureFirstByteAccel() {
   }
   if (count == 0 || count > 64)
     return;
-  if (first_byte_finder_.Build(bits))
+  if (first_byte_finder_.Build(bits)) {
     accel_ = Accel::kFirstByte;
+    accel_lookahead_ = 1;
+  }
 }
 
 const void* Prog::PrefixAccel_Finder(const void* data, size_t size) {
@@ -1078,14 +1083,18 @@ const void* Prog::PrefixAccel_Finder(const void* data, size_t size) {
 
 bool Prog::ConfigureMultiLiteralAccel(
     const std::vector<std::string>& prefixes) {
-  for (const std::string& prefix : prefixes)
+  size_t longest = 0;
+  for (const std::string& prefix : prefixes) {
     if (prefix.size() < 2)
       return false;
+    longest = std::max(longest, prefix.size());
+  }
   if (!multi_literal_finder_.Build(
           prefixes.size(),
           [&](size_t i) -> absl::string_view { return prefixes[i]; }))
     return false;
   accel_ = Accel::kMultiLiteral;
+  accel_lookahead_ = longest;
   return true;
 }
 
@@ -1103,6 +1112,7 @@ void Prog::ConfigurePrefixAccel(const std::string& prefix,
     prefix_literal_ = prefix;
     prefix_finder_ = LiteralFinder(prefix_literal_);
   }
+  accel_lookahead_ = prefix_size_;
 }
 
 const void* Prog::PrefixAccel_ShiftDFA(const void* data, size_t size) {

@@ -340,16 +340,6 @@ Regexp* Regexp::LiteralString(Rune* runes, int nrunes, ParseFlags flags) {
 
 namespace {
 
-bool HasAnyByte(Regexp* re) {
-  if (re->op() == kRegexpAnyByte)
-    return true;
-  for (int i = 0; i < re->nsub(); i++) {
-    if (HasAnyByte(re->sub()[i]))
-      return true;
-  }
-  return false;
-}
-
 bool CoversNonAscii(CharClass* cc) {
   Rune next = 0x80;
   for (CharClass::iterator it = cc->begin(); it != cc->end(); ++it) {
@@ -390,7 +380,8 @@ bool StartsOnBoundary(Regexp* re) {
 }  // namespace
 
 Regexp* Regexp::BytewiseRuns() {
-  if ((parse_flags() & Latin1) || HasAnyByte(this))
+  if ((parse_flags() & Latin1) ||
+      AnyOp([](RegexpOp op) { return op == kRegexpAnyByte; }))
     return NULL;
   return Bytewise(kFollowMatchEnd);
 }
