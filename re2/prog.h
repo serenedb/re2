@@ -244,6 +244,8 @@ class Prog {
   size_t bit_state_text_max_size() { return bit_state_text_max_size_; }
   int64_t dfa_mem() { return dfa_mem_; }
   void set_dfa_mem(int64_t dfa_mem) { dfa_mem_ = dfa_mem; }
+  int64_t min_dfa_mem() { return min_dfa_mem_; }
+  void set_min_dfa_mem(int64_t min_dfa_mem) { min_dfa_mem_ = min_dfa_mem; }
   bool thread_safe() { return thread_safe_; }
   void set_thread_safe(bool b) { thread_safe_ = b; }
 
@@ -503,6 +505,8 @@ class Prog {
   PODArray<uint8_t> onepass_nodes_;  // data for OnePass nodes
 
   int64_t dfa_mem_;         // Maximum memory for DFAs.
+  int64_t min_dfa_mem_;     // What each DFA not shared between threads may
+                            // take in any case, if that pays off.
   DFA<true>* dfa_first_;    // DFA cached for kFirstMatch/kManyMatch
   DFA<true>* dfa_longest_;  // DFA cached for kLongestMatch/kFullMatch
   DFA<false>* owned_first_;

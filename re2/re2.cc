@@ -387,6 +387,11 @@ static bool ClassRunBits(Regexp* re, uint64_t* bits) {
   return true;
 }
 
+// Returns the memory for a DFA to hold the states of a pattern that long.
+static int64_t MinDFAMem(absl::string_view pattern) {
+  return std::min<int64_t>(int64_t{768}*pattern.size(), 128<<20);
+}
+
 void RE2::Init(absl::string_view pattern, const Options& options) {
   static absl::once_flag empty_once;
   absl::call_once(empty_once, []() {
@@ -465,6 +470,7 @@ void RE2::Init(absl::string_view pattern, const Options& options) {
     return;
   }
   prog_->set_thread_safe(options_.thread_safe());
+  prog_->set_min_dfa_mem(MinDFAMem(*pattern_));
 
   // We used to compute this lazily, but it's used during the
   // typical control flow for a match call, so we now compute
@@ -519,8 +525,10 @@ re2::Prog* RE2::ReverseProg() const {
   absl::call_once(rprog_once_, [](const RE2* re) {
     re->rprog_ =
         re->suffix_regexp_->CompileToReverseProg(re->options_.max_mem() / 3);
-    if (re->rprog_ != NULL)
+    if (re->rprog_ != NULL) {
       re->rprog_->set_thread_safe(re->options_.thread_safe());
+      re->rprog_->set_min_dfa_mem(MinDFAMem(*re->pattern_));
+    }
     if (re->rprog_ == NULL) {
       if (re->options_.log_errors())
         ABSL_LOG(ERROR) << "Error reverse compiling '" << trunc(*re->pattern_)

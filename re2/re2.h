@@ -676,6 +676,11 @@ class RE2 {
     //
     // Once a DFA fills its budget, it flushes its cache and starts over.
     // If this happens too often, RE2 falls back on the NFA implementation.
+    //
+    // The states of a long pattern need more than that.  So a DFA that is not
+    // shared between threads (set_thread_safe(false)) may take up to 768 bytes
+    // per byte of the pattern, but at most 128 MB, as long as that is faster
+    // than the NFA.
 
     // For now, make the default budget something close to Code Search.
     static const int kDefaultMaxMem = 8<<20;

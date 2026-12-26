@@ -204,6 +204,73 @@ TEST(SingleThreaded, SearchDFA) {
   ASSERT_EQ(search_failures, 0);
 }
 
+// Searches random rows of words with an alternation of pairs of these words,
+// without threads, checks what the DFA finds against the NFA and returns how
+// many rows the DFA left to the NFA.
+static int CountPaused(int npairs, const char* between, int64_t min_dfa_mem,
+                       int nrows) {
+  uint32_t random = 1;
+  auto next = [&](uint32_t n) {
+    random = random*1664525 + 1013904223;
+    return (random >> 16) % n;
+  };
+  std::vector<std::string> words(1000);
+  for (std::string& word : words)
+    while (word.size() < 6)
+      word.push_back(static_cast<char>('a' + next(20)));
+
+  std::string pattern;
+  for (int i = 0; i < npairs; i++) {
+    if (i > 0)
+      pattern += "|";
+    pattern += words[next(1000)] + between + words[next(1000)];
+  }
+  Regexp* re = Regexp::Parse(pattern, Regexp::LikePerl, NULL);
+  EXPECT_TRUE(re != NULL);
+  Prog* prog = re->CompileToProg(RE2::Options::kDefaultMaxMem*2/3);
+  EXPECT_TRUE(prog != NULL);
+  prog->set_thread_safe(false);
+  prog->set_min_dfa_mem(min_dfa_mem);
+
+  int paused = 0;
+  for (int i = 0; i < nrows; i++) {
+    std::string row;
+    for (int j = 0; j < 20; j++)
+      row += words[next(1000)] + " ";
+    bool failed = false;
+    bool matched = prog->SearchDFA(row, absl::string_view(), Prog::kUnanchored,
+                                   Prog::kFirstMatch, NULL, &failed, NULL);
+    if (failed)
+      paused++;
+    else if (i % 64 == 0)
+      EXPECT_EQ(matched, prog->SearchNFA(row, absl::string_view(),
+                                         Prog::kUnanchored, Prog::kFirstMatch,
+                                         NULL, 0));
+  }
+  delete prog;
+  re->Decref();
+  return paused;
+}
+
+TEST(SingleThreaded, PausesUnlessItPaysOff) {
+  const int64_t kMem = 32<<20;
+  const int kRows = 4096;
+
+  // Which first words a row had is a state of its own, so nearly every byte
+  // of a row needs a new one.
+  EXPECT_GT(CountPaused(1500, " .*", kMem, kRows), kRows*9/10);
+  EXPECT_GT(CountPaused(250, " .*", kMem, kRows), kRows/2);
+
+  // The states are the prefixes of the pairs, which the rows share, so it
+  // has seen most of them after a while and is never paused from then on.
+  const int learning = CountPaused(1500, " ", kMem, 4*kRows);
+  EXPECT_LT(learning, kRows);
+  EXPECT_EQ(CountPaused(1500, " ", kMem, 5*kRows), learning);
+
+  // Within max_mem it is never paused.
+  EXPECT_EQ(CountPaused(250, " .*", 0, kRows), 0);
+}
+
 // Helper function: searches for match, which should match,
 // and no_match, which should not.
 static void DoSearch(Prog* prog, absl::string_view match,
