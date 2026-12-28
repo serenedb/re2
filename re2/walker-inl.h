@@ -95,6 +95,7 @@ template<typename T> class Regexp::Walker {
   bool stopped_early_;
   int max_visits_;
 
+  void Clear();
   T WalkInternal(Regexp* re, T top_arg, bool use_copy);
 
   Walker(const Walker&) = delete;
@@ -140,7 +141,7 @@ template<typename T> Regexp::Walker<T>::Walker() {
 }
 
 template<typename T> Regexp::Walker<T>::~Walker() {
-  Reset();
+  Clear();
 }
 
 // Clears the stack.  Should never be necessary, since
@@ -149,11 +150,16 @@ template<typename T> Regexp::Walker<T>::~Walker() {
 template<typename T> void Regexp::Walker<T>::Reset() {
   if (!stack_.empty()) {
     ABSL_LOG(DFATAL) << "Stack not empty.";
-    while (!stack_.empty()) {
-      if (stack_.top().re->nsub_ > 1)
-        delete[] stack_.top().child_args;
-      stack_.pop();
-    }
+    Clear();
+  }
+}
+
+template<typename T> void Regexp::Walker<T>::Clear() {
+  while (!stack_.empty()) {
+    WalkState<T>& s = stack_.top();
+    if (s.child_args != &s.child_arg)
+      delete[] s.child_args;
+    stack_.pop();
   }
 }
 

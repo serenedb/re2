@@ -17,6 +17,7 @@
 #include <utility>
 #include <vector>
 
+#include "absl/cleanup/cleanup.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/log/absl_check.h"
 #include "absl/log/absl_log.h"
@@ -108,7 +109,8 @@ class Compiler : public Regexp::Walker<Frag> {
   // Caller is responsible for deleting Prog when finished with it.
   // If reversed is true, compiles for walking over the input
   // string backward (reverses all concatenations).
-  static Prog *Compile(Regexp* re, bool reversed, int64_t max_mem);
+  static Prog *Compile(Regexp* re, bool reversed, int64_t max_mem,
+                       const MemoryAllocator& memory);
 
   // Compiles alternation of all the re to a new Prog.
   // Each re has a match with an id equal to its index in the vector.
@@ -256,7 +258,7 @@ int Compiler::AllocInst(int n) {
       cap = 8;
     while (ninst_ + n > cap)
       cap *= 2;
-    PODArray<Prog::Inst> inst(cap);
+    PODArray<Prog::Inst> inst(cap, prog_->memory());
     if (inst_.data() != NULL)
       memmove(inst.data(), inst_.data(), ninst_*sizeof inst_[0]);
     memset(inst.data() + ninst_, 0, (cap - ninst_)*sizeof inst_[0]);
@@ -1125,8 +1127,10 @@ void Compiler::Setup(Regexp::ParseFlags flags, int64_t max_mem,
 // If reversed is true, compiles a program that expects
 // to run over the input string backward (reverses all concatenations).
 // The reversed flag is also recorded in the returned program.
-Prog* Compiler::Compile(Regexp* re, bool reversed, int64_t max_mem) {
+Prog* Compiler::Compile(Regexp* re, bool reversed, int64_t max_mem,
+                        const MemoryAllocator& memory) {
   Compiler c;
+  c.prog_->set_memory(memory);
   c.Setup(re->parse_flags(), max_mem, RE2::UNANCHORED /* unused */);
   c.reversed_ = reversed;
 
@@ -1135,6 +1139,7 @@ Prog* Compiler::Compile(Regexp* re, bool reversed, int64_t max_mem) {
   Regexp* sre = re->Simplify();
   if (sre == NULL)
     return NULL;
+  absl::Cleanup release = [&] { sre->Decref(); };
 
   // Record whether prog is anchored, removing the anchors.
   // (They get in the way of other optimizations.)
@@ -1143,7 +1148,6 @@ Prog* Compiler::Compile(Regexp* re, bool reversed, int64_t max_mem) {
 
   // Generate fragment for entire regexp.
   Frag all = c.WalkExponential(sre, Frag(), 2*c.max_ninst_);
-  sre->Decref();
   if (c.failed_)
     return NULL;
 
@@ -1226,11 +1230,20 @@ Prog* Compiler::Finish(Regexp* re) {
 
 // Converts Regexp to Prog.
 Prog* Regexp::CompileToProg(int64_t max_mem) {
-  return Compiler::Compile(this, false, max_mem);
+  return Compiler::Compile(this, false, max_mem, MemoryAllocator());
+}
+
+Prog* Regexp::CompileToProg(int64_t max_mem, const MemoryAllocator& memory) {
+  return Compiler::Compile(this, false, max_mem, memory);
 }
 
 Prog* Regexp::CompileToReverseProg(int64_t max_mem) {
-  return Compiler::Compile(this, true, max_mem);
+  return Compiler::Compile(this, true, max_mem, MemoryAllocator());
+}
+
+Prog* Regexp::CompileToReverseProg(int64_t max_mem,
+                                   const MemoryAllocator& memory) {
+  return Compiler::Compile(this, true, max_mem, memory);
 }
 
 Frag Compiler::DotStar() {
@@ -1245,9 +1258,9 @@ Prog* Compiler::CompileSet(Regexp* re, RE2::Anchor anchor, int64_t max_mem) {
   Regexp* sre = re->Simplify();
   if (sre == NULL)
     return NULL;
+  absl::Cleanup release = [&] { sre->Decref(); };
 
   Frag all = c.WalkExponential(sre, Frag(), 2*c.max_ninst_);
-  sre->Decref();
   if (c.failed_)
     return NULL;
 

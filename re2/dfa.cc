@@ -492,7 +492,7 @@ DFA<kThreadSafe>::DFA(Prog* prog, Prog::MatchKind kind, int64_t max_mem)
 
   q0_ = new Workq(prog_->size(), nmark);
   q1_ = new Workq(prog_->size(), nmark);
-  stack_ = PODArray<int>(nstack);
+  stack_ = PODArray<int>(nstack, prog_->memory());
 }
 
 template <bool kThreadSafe>
@@ -815,14 +815,14 @@ typename DFA<kThreadSafe>::State* DFA<kThreadSafe>::CachedState(
   // inst_ is stored separately since it's colder; this also
   // means that the States for a given DFA are the same size
   // class, so the allocator can hopefully pack them better.
-  char* space = std::allocator<char>().allocate(mem);
+  char* space = static_cast<char*>(prog_->memory().Allocate(mem));
   State* s = new (space) State;
   (void) new (s->next_) std::atomic<State*>[nnext];
   // Work around a unfortunate bug in older versions of libstdc++.
   // (https://gcc.gnu.org/bugzilla/show_bug.cgi?id=64658)
   for (int i = 0; i < nnext; i++)
     (void) new (s->next_ + i) std::atomic<State*>(NULL);
-  s->inst_ = std::allocator<int>().allocate(ninst);
+  s->inst_ = static_cast<int*>(prog_->memory().Allocate(ninst * sizeof(int)));
   (void) new (s->inst_) int[ninst];
   memmove(s->inst_, inst, instmem);
   s->ninst_ = ninst;
@@ -844,12 +844,12 @@ void DFA<kThreadSafe>::ClearCache() {
     typename StateSet::iterator tmp = begin;
     ++begin;
     // Deallocate the instruction array, which is stored separately as above.
-    std::allocator<int>().deallocate((*tmp)->inst_, (*tmp)->ninst_);
+    prog_->memory().Deallocate((*tmp)->inst_, (*tmp)->ninst_ * sizeof(int));
     // Deallocate the blob of memory that we allocated in DFA::CachedState().
     // We recompute mem in order to benefit from sized delete where possible.
     int nnext = prog_->bytemap_range() + 1;  // + 1 for kByteEndText slot
     int mem = sizeof(State) + nnext*sizeof(std::atomic<State*>);
-    std::allocator<char>().deallocate(reinterpret_cast<char*>(*tmp), mem);
+    prog_->memory().Deallocate(*tmp, mem);
   }
   state_cache_.clear();
 }
