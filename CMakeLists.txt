@@ -207,6 +207,7 @@ if(RE2_BUILD_TESTING OR RE2_TEST OR RE2_BENCHMARK)
         compile_test
         filtered_re2_test
         mimics_pcre_test
+        nfa_test
         parse_test
         possible_match_test
         re2_test

@@ -49,6 +49,7 @@ constexpr size_t kUsefulDivisor = 4;
 constexpr int kWindow = 16;
 constexpr int kPlainTexts = 64;
 constexpr int kMaxPlainTexts = 65536;
+constexpr size_t kBytesOfSlot = 2 * sizeof(int16_t);
 
 size_t Work(size_t pos, size_t stepped) {
   return stepped + (pos - stepped) / kSkippedDivisor;
@@ -184,6 +185,7 @@ class TDFA {
     std::vector<int16_t> slots;
     bool match = false;
     bool cut = false;
+    bool too_large = false;
     std::vector<int16_t> match_slots;
   };
   struct StackEntry {
@@ -213,6 +215,7 @@ class TDFA {
   bool full_;
   bool has_empty_;
   int nclass_;
+  size_t most_slots_;
   std::atomic<bool> failed_{false};
   std::atomic<uintptr_t> start_[3][8] = {};
   int class_byte_[256];
@@ -234,6 +237,9 @@ TDFA::TDFA(Prog* prog, int nslots, bool full, std::atomic<int64_t>* budget)
       full_(full),
       has_empty_(prog->inst_count(kInstEmptyWidth) != 0),
       nclass_(prog->bytemap_range()),
+      most_slots_(static_cast<size_t>(std::max<int64_t>(
+                      budget->load(std::memory_order_relaxed), 0)) /
+                  kBytesOfSlot),
       budget_(budget),
       visited_(prog->size()) {
   for (int c = 255; c >= 0; c--)
@@ -315,6 +321,10 @@ void TDFA::Expand(int id0, int16_t* slots, uint32_t flags, int c,
           if (c < 0 || !ip->Matches(c)) {
             id = ip->last() ? 0 : id + 1;
             break;
+          }
+          if (x->slots.size() + nslots_ > most_slots_) {
+            x->cut = x->too_large = true;
+            return;
           }
           x->roots.push_back(ip->out());
           x->slots.insert(x->slots.end(), slots, slots + nslots_);
@@ -515,7 +525,9 @@ uintptr_t TDFA::NextLocked(TState* s, int index, int c) {
   uint8_t inject = s->inject == kInjectAlways ? kInjectAlways : kInjectNone;
   if (x.match && !full_)
     inject = kInjectNone;
-  next = Publish(x, inject, final ? 0 : ContextAfter(c), s->nregs, final);
+  next = x.too_large
+             ? 0
+             : Publish(x, inject, final ? 0 : ContextAfter(c), s->nregs, final);
   if (next == 0) {
     failed_.store(true, std::memory_order_relaxed);
     return 0;

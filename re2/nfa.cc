@@ -66,12 +66,18 @@ class NFA {
               bool longest, absl::string_view* submatch, int nsubmatch);
 
  private:
+  static constexpr int kAll = -1;
+
   struct Thread {
+    int ref;
+    int cap;
+    int depth;
+    const char* begin;
     union {
-      int ref;
-      Thread* next;  // when on free list
+      const char* pos;
+      const char** all;
     };
-    const char** capture;
+    Thread* rest;
   };
 
   // State for explicit stack in AddToThreadq.
@@ -85,9 +91,10 @@ class NFA {
   // choices appear earlier in the list.
   typedef SparseArray<Thread*> Threadq;
 
-  inline Thread* AllocThread();
+  inline Thread* AllocThread(int cap, const char* pos, Thread* rest);
   inline Thread* Incref(Thread* t);
   inline void Decref(Thread* t);
+  void Shorten(Thread* t);
 
   // Follows all empty arrows from id0 and enqueues all the states reached.
   // Enqueues only the ByteRange instructions that match byte c.
@@ -107,15 +114,14 @@ class NFA {
            const char* p);
 
   // Returns text version of capture information, for debugging.
-  std::string FormatCapture(const char** capture);
+  std::string FormatCapture(const Thread* t);
 
-  void CopyCapture(const char** dst, const char** src) {
-    memmove(dst, src, ncapture_*sizeof src[0]);
-  }
+  void CopyCapture(const char** dst, const Thread* t);
 
   Prog* prog_;                // underlying program
   int start_;                 // start instruction in program
   int ncapture_;              // number of submatches to track
+  int most_depth_;
   bool longest_;              // whether searching for longest match
   bool endmatch_;             // whether match must end at text.end()
   const char* btext_;         // beginning of text (for FormatSubmatch)
@@ -135,6 +141,7 @@ NFA::NFA(Prog* prog) {
   prog_ = prog;
   start_ = prog_->start();
   ncapture_ = 0;
+  most_depth_ = 0;
   longest_ = false;
   endmatch_ = false;
   btext_ = NULL;
@@ -154,22 +161,24 @@ NFA::NFA(Prog* prog) {
 NFA::~NFA() {
   delete[] match_;
   for (const Thread& t : arena_)
-    delete[] t.capture;
+    if (t.cap == kAll)
+      delete[] t.all;
 }
 
-NFA::Thread* NFA::AllocThread() {
+NFA::Thread* NFA::AllocThread(int cap, const char* pos, Thread* rest) {
   Thread* t = freelist_;
   if (t != NULL) {
-    freelist_ = t->next;
-    t->ref = 1;
-    // We don't need to touch t->capture because
-    // the caller will immediately overwrite it.
-    return t;
+    freelist_ = t->rest;
+  } else {
+    arena_.emplace_back();
+    t = &arena_.back();
   }
-  arena_.emplace_back();
-  t = &arena_.back();
   t->ref = 1;
-  t->capture = new const char*[ncapture_];
+  t->cap = cap;
+  t->depth = rest == NULL ? 0 : rest->depth + 1;
+  t->begin = rest == NULL ? pos : rest->begin;
+  t->pos = pos;
+  t->rest = rest;
   return t;
 }
 
@@ -181,12 +190,46 @@ NFA::Thread* NFA::Incref(Thread* t) {
 
 void NFA::Decref(Thread* t) {
   ABSL_DCHECK(t != NULL);
-  t->ref--;
-  if (t->ref > 0)
+  while (t != NULL && --t->ref == 0) {
+    Thread* rest = t->rest;
+    if (t->cap == kAll) {
+      delete[] t->all;
+      t->cap = 0;
+    }
+    t->rest = freelist_;
+    freelist_ = t;
+    t = rest;
+  }
+}
+
+void NFA::Shorten(Thread* t) {
+  Thread* middle = t;
+  int depth = 0;
+  for (; middle->rest != NULL && depth < most_depth_ / 2; depth++)
+    middle = middle->rest;
+  Thread* rest = middle->rest;
+  if (rest != NULL && rest->rest != NULL) {
+    Thread* flat = AllocThread(0, rest->begin, NULL);
+    flat->all = new const char*[ncapture_];
+    flat->cap = kAll;
+    CopyCapture(flat->all, rest);
+    middle->rest = flat;
+    Decref(rest);
+    depth++;
+  }
+  t->depth = depth;
+}
+
+void NFA::CopyCapture(const char** dst, const Thread* t) {
+  memset(dst, 0, ncapture_ * sizeof dst[0]);
+  for (; t != NULL && t->cap != kAll; t = t->rest)
+    if (dst[t->cap] == NULL)
+      dst[t->cap] = t->pos;
+  if (t == NULL)
     return;
-  ABSL_DCHECK_EQ(t->ref, 0);
-  t->next = freelist_;
-  freelist_ = t;
+  for (int i = 0; i < ncapture_; i++)
+    if (dst[i] == NULL)
+      dst[i] = t->all[i];
 }
 
 // Follows all empty arrows from id0 and enqueues all the states reached.
@@ -215,7 +258,7 @@ void NFA::AddToThreadq(Threadq* q, int id0, int c, absl::string_view context,
 
   Loop:
     if (a.t != NULL) {
-      // t0 was a thread that we allocated and copied in order to
+      // t0 was a thread that we allocated in order to
       // record the capture, so we must now decref it.
       Decref(t0);
       t0 = a.t;
@@ -226,7 +269,7 @@ void NFA::AddToThreadq(Threadq* q, int id0, int c, absl::string_view context,
       continue;
     if (q->has_index(id)) {
       if (ExtraDebug)
-        absl::FPrintF(stderr, "  [%d%s]\n", id, FormatCapture(t0->capture));
+        absl::FPrintF(stderr, "  [%d%s]\n", id, FormatCapture(t0));
       continue;
     }
 
@@ -273,10 +316,7 @@ void NFA::AddToThreadq(Threadq* q, int id0, int c, absl::string_view context,
         stk[nstk++] = {0, t0};
 
         // Record capture.
-        t = AllocThread();
-        CopyCapture(t->capture, t0->capture);
-        t->capture[j] = p;
-        t0 = t;
+        t0 = AllocThread(j, p, Incref(t0));
       }
       a = {ip->out(), NULL};
       goto Loop;
@@ -289,7 +329,7 @@ void NFA::AddToThreadq(Threadq* q, int id0, int c, absl::string_view context,
       t = Incref(t0);
       *tp = t;
       if (ExtraDebug)
-        absl::FPrintF(stderr, " + %d%s\n", id, FormatCapture(t0->capture));
+        absl::FPrintF(stderr, " + %d%s\n", id, FormatCapture(t0));
 
       if (ip->hint() == 0)
         break;
@@ -301,7 +341,7 @@ void NFA::AddToThreadq(Threadq* q, int id0, int c, absl::string_view context,
       t = Incref(t0);
       *tp = t;
       if (ExtraDebug)
-        absl::FPrintF(stderr, " ! %d%s\n", id, FormatCapture(t0->capture));
+        absl::FPrintF(stderr, " ! %d%s\n", id, FormatCapture(t0));
 
     Next:
       if (ip->last())
@@ -340,7 +380,7 @@ int NFA::Step(Threadq* runq, Threadq* nextq, int c, absl::string_view context,
 
     if (longest_) {
       // Can skip any threads started after our current best match.
-      if (matched_ && match_[0] < t->capture[0]) {
+      if (matched_ && match_[0] < t->begin) {
         Decref(t);
         continue;
       }
@@ -356,6 +396,8 @@ int NFA::Step(Threadq* runq, Threadq* nextq, int c, absl::string_view context,
         break;
 
       case kInstByteRange:
+        if (t->depth > most_depth_)
+          Shorten(t);
         AddToThreadq(nextq, ip->out(), c, context, p, t);
         break;
 
@@ -364,7 +406,7 @@ int NFA::Step(Threadq* runq, Threadq* nextq, int c, absl::string_view context,
           break;
         // The match is ours if we want it.
         if (ip->greedy(prog_) || longest_) {
-          CopyCapture(match_, t->capture);
+          CopyCapture(match_, t);
           matched_ = true;
 
           Decref(t);
@@ -384,7 +426,7 @@ int NFA::Step(Threadq* runq, Threadq* nextq, int c, absl::string_view context,
         // by storing p instead of p-1. (What would the latter even mean?!)
         // This complements the special case in NFA::Search().
         if (p == NULL) {
-          CopyCapture(match_, t->capture);
+          CopyCapture(match_, t);
           match_[1] = p;
           matched_ = true;
           break;
@@ -397,16 +439,16 @@ int NFA::Step(Threadq* runq, Threadq* nextq, int c, absl::string_view context,
           // Leftmost-longest mode: save this match only if
           // it is either farther to the left or at the same
           // point but longer than an existing match.
-          if (!matched_ || t->capture[0] < match_[0] ||
-              (t->capture[0] == match_[0] && p-1 > match_[1])) {
-            CopyCapture(match_, t->capture);
+          if (!matched_ || t->begin < match_[0] ||
+              (t->begin == match_[0] && p - 1 > match_[1])) {
+            CopyCapture(match_, t);
             match_[1] = p-1;
             matched_ = true;
           }
         } else {
           // Leftmost-biased mode: this match is by definition
           // better than what we've already found (see next line).
-          CopyCapture(match_, t->capture);
+          CopyCapture(match_, t);
           match_[1] = p-1;
           matched_ = true;
 
@@ -430,7 +472,9 @@ int NFA::Step(Threadq* runq, Threadq* nextq, int c, absl::string_view context,
   return 0;
 }
 
-std::string NFA::FormatCapture(const char** capture) {
+std::string NFA::FormatCapture(const Thread* t) {
+  PODArray<const char*> capture(ncapture_);
+  CopyCapture(capture.data(), t);
   std::string s;
   for (int i = 0; i < ncapture_; i+=2) {
     if (capture[i] == NULL)
@@ -486,6 +530,7 @@ bool NFA::Search(absl::string_view text, absl::string_view context,
     // whether we've seen any matches at all.
     ncapture_ = 2;
   }
+  most_depth_ = ncapture_ / 16 + 64;
 
   match_ = new const char*[ncapture_];
   memset(match_, 0, ncapture_*sizeof match_[0]);
@@ -522,7 +567,7 @@ bool NFA::Search(absl::string_view text, absl::string_view context,
         Thread* t = i->value();
         if (t == NULL)
           continue;
-        absl::FPrintF(stderr, " %d%s", i->index(), FormatCapture(t->capture));
+        absl::FPrintF(stderr, " %d%s", i->index(), FormatCapture(t));
       }
       absl::FPrintF(stderr, "\n");
     }
@@ -582,9 +627,7 @@ bool NFA::Search(absl::string_view text, absl::string_view context,
           p = etext_;
       }
 
-      Thread* t = AllocThread();
-      CopyCapture(t->capture, match_);
-      t->capture[0] = p;
+      Thread* t = AllocThread(0, p, NULL);
       AddToThreadq(runq, start_, p < etext_ ? p[0] & 0xFF : -1, context, p,
                    t);
       Decref(t);
