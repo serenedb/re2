@@ -452,7 +452,9 @@ void RE2::Init(absl::string_view pattern, const Options& options) {
   else {
     suffix_regexp_ = entire_regexp_->Incref();
   }
-  if (options_.valid_utf8()) {
+  const bool nests_deeply =
+      pattern_->size() > Regexp::kMostLevels && entire_regexp_->NestsDeeply();
+  if (options_.valid_utf8() && !nests_deeply) {
     if (re2::Regexp* bytewise = suffix_regexp_->BytewiseRuns()) {
       suffix_regexp_->Decref();
       suffix_regexp_ = bytewise;

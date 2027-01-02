@@ -1294,6 +1294,52 @@ TEST(RE2, DeepRecursion) {
   ASSERT_TRUE(RE2::FullMatch(comment, re));
 }
 
+TEST(RE2, DeeplyNestedGroups) {
+  const auto repeated = [](const char* s, int count) {
+    std::string all;
+    for (int i = 0; i < count; i++)
+      all += s;
+    return all;
+  };
+  const struct {
+    const char* open;
+    const char* close;
+    const char* text;
+    const char* match;
+  } shapes[] = {
+      {"(", ")", "xxaxx", "a"},
+      {"(?:a|b", ")", "xbbax", "bba"},
+      {"(?:a*", "b)*", "xabx", ""},
+      {"(?:x?", "c?)+", "zxacz", "xac"},
+  };
+  for (const auto& shape : shapes) {
+    for (const int levels : {10, 900, 1100, 200000}) {
+      for (const bool valid_utf8 : {false, true}) {
+        RE2::Options options;
+        options.set_thread_safe(false);
+        options.set_valid_utf8(valid_utf8);
+        options.set_max_mem(int64_t{1} << 30);
+        const RE2 re(
+            repeated(shape.open, levels) + "a" + repeated(shape.close, levels),
+            options);
+        if (!re.ok()) {
+          ASSERT_GT(levels, 1100) << shape.open;
+          ASSERT_EQ(re.error_code(), RE2::ErrorPatternTooLarge) << shape.open;
+          continue;
+        }
+        for (int i = 0; i < 40; i++) {
+          absl::string_view match;
+          ASSERT_TRUE(RE2::PartialMatch(shape.text, re));
+          const absl::string_view text = shape.text;
+          ASSERT_TRUE(
+              re.Match(text, 0, text.size(), RE2::UNANCHORED, &match, 1));
+          ASSERT_EQ(match, shape.match) << shape.open << " " << levels;
+        }
+      }
+    }
+  }
+}
+
 // Suggested by Josh Hyman.  Failed when SearchOnePass was
 // not implementing case-folding.
 TEST(CaseInsensitive, MatchAndConsume) {

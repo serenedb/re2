@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <map>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "absl/base/call_once.h"
@@ -442,6 +443,19 @@ Regexp* Regexp::Bytewise(RunFollow follow) {
     default:
       return Incref();
   }
+}
+
+bool Regexp::NestsDeeply() {
+  std::vector<std::pair<Regexp*, size_t>> stack{{this, 1}};
+  while (!stack.empty()) {
+    const auto [re, level] = stack.back();
+    stack.pop_back();
+    if (level > kMostLevels)
+      return true;
+    for (int i = 0; i < re->nsub_; i++)
+      stack.emplace_back(re->sub()[i], level + 1);
+  }
+  return false;
 }
 
 Regexp* Regexp::NewCharClass(CharClass* cc, ParseFlags flags) {

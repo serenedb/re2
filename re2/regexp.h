@@ -392,6 +392,10 @@ class Regexp {
 
   Regexp* BytewiseRuns();
 
+  static constexpr size_t kMostLevels = 1000;
+
+  bool NestsDeeply();
+
   // Decrements reference count and deletes this object if count reaches 0.
   void Decref();
 
